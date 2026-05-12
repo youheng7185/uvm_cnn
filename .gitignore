@@ -1,0 +1,4 @@
+dsim_work/
+metrics.db
+*.log
+*.env
