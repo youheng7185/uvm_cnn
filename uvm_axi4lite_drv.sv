@@ -86,10 +86,93 @@ class uvm_axi4lite_drv extends uvm_driver #(uvm_axi4lite_txn);
    endtask // reset_signals
 
    // drive_transfer
-   virtual protected task drive_transfer (uvm_axi4lite_txn txn);
-      drive_address_phase(txn);
-      drive_data_phase(txn);
-   endtask : drive_transfer
+   virtual protected task drive_transfer(uvm_axi4lite_txn txn);
+      case (txn.trans)
+         WRITE: drive_write(txn);
+         READ:  drive_read(txn);
+      endcase
+   endtask
+
+   // FIX: Drive AW and W channels simultaneously (fork/join)
+   virtual protected task drive_write(uvm_axi4lite_txn txn);
+      int to_ctr;
+
+      // Present AWVALID and WVALID at the same clock edge
+      @(posedge vif.clk);
+      vif.AWADDR  <= {16'h0, txn.addr};
+      vif.AWPROT  <= 3'h0;
+      vif.AWVALID <= 1'b1;
+      vif.WDATA   <= txn.data;    // <-- txn.data, not rw_data
+      vif.WSTRB   <= 4'hf;
+      vif.WVALID  <= 1'b1;
+
+      // Wait for AWREADY (which the RTL also uses as WREADY)
+      for (to_ctr = 0; to_ctr <= 31; to_ctr++) begin
+         @(posedge vif.clk);
+         if (vif.AWREADY) break;
+      end
+      if (to_ctr == 31)
+         `uvm_error("DRV", "AWREADY timeout on write");
+
+      // Deassert both
+      vif.AWADDR  <= 32'h0;
+      vif.AWPROT  <= 3'h0;
+      vif.AWVALID <= 1'b0;
+      vif.WDATA   <= 32'h0;
+      vif.WSTRB   <= 4'h0;
+      vif.WVALID  <= 1'b0;
+
+      // Wait for write response (BVALID)
+      for (to_ctr = 0; to_ctr <= 31; to_ctr++) begin
+         @(posedge vif.clk);
+         if (vif.BVALID) break;
+      end
+
+      if (to_ctr == 31) begin
+         `uvm_error("DRV", "BVALID timeout on write")
+      end else begin
+         if (vif.BRESP != 2'h0)
+            `uvm_error("DRV", "ERROR write response")
+         vif.BREADY <= 1'b1;
+         @(posedge vif.clk);
+         vif.BREADY <= 1'b0;
+      end
+   endtask
+
+   virtual protected task drive_read(uvm_axi4lite_txn txn);
+      int to_ctr;
+
+      @(posedge vif.clk);
+      vif.ARADDR  <= {16'h0, txn.addr};
+      vif.ARPROT  <= 3'h0;
+      vif.ARVALID <= 1'b1;
+
+      for (to_ctr = 0; to_ctr <= 31; to_ctr++) begin
+         @(posedge vif.clk);
+         if (vif.ARREADY) break;
+      end
+      if (to_ctr == 31)
+         `uvm_error("DRV", "ARREADY timeout on read");
+
+      vif.ARADDR  <= 32'h0;
+      vif.ARPROT  <= 3'h0;
+      vif.ARVALID <= 1'b0;
+
+      // Wait for RVALID
+      for (to_ctr = 0; to_ctr <= 31; to_ctr++) begin
+         @(posedge vif.clk);
+         if (vif.RVALID) break;
+      end
+      if (to_ctr == 31) begin
+         `uvm_error("DRV", "RVALID timeout on read")
+      end else begin
+         if (vif.RRESP != 2'h0)
+            `uvm_error("DRV", "ERROR read response")
+         vif.RREADY <= 1'b1;
+         @(posedge vif.clk);
+         vif.RREADY <= 1'b0;
+      end
+   endtask
 
    // drive_address_phase
    virtual protected task drive_address_phase (uvm_axi4lite_txn txn);

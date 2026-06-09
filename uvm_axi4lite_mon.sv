@@ -56,42 +56,42 @@ class uvm_axi4lite_mon extends uvm_monitor;
       join
    endtask // run_phase
 
-   virtual protected task collect_transactions();
-      bit valid_txn = 0;
-      
-      forever begin
-	 txn = new();
-	 if (vif.rst == 'b0)
-	   @(posedge vif.rst);
-	 if (vif.AWVALID == 'b1) begin
-	   txn.trans = WRITE;	    
-	   txn.addr  = vif.AWADDR[15:0];
-	   @(posedge vif.WVALID);
-	   txn.data  = vif.WDATA;
-	   @(negedge vif.WVALID);
-	   valid_txn = 1;
-	 end
-	 else if (vif.ARVALID == 'b1) begin
-	   txn.trans = READ;	    
-	   txn.addr  = vif.ARADDR[15:0];
-	   @(posedge vif.RVALID);
-	   txn.data  = vif.RDATA;
-	   @(negedge vif.RVALID);
-	   valid_txn = 1;
-	 end
-	 @(posedge vif.clk);
-//	 txn.data = vif.data;
-//	 while (vif.valid == 'b1) begin
-//	    @(posedge vif.clk);
-//	    txn.cycles++;
-//	 end
-//	 txn.cycles--;
-	 if (valid_txn == 'b1 ) begin
-	   `uvm_info("MON", txn.convert2string(), UVM_LOW)
-	   item_collected_port.write(txn);
-	 end
-	 valid_txn = 0;
-      end
-   endtask // collect_transactions
+	virtual protected task collect_transactions();
+		bit [15:0] latched_araddr;
+
+		forever begin
+			@(posedge vif.clk);
+
+			if (!vif.rst) begin
+				@(posedge vif.rst);
+				continue;
+			end
+
+			// Latch write transaction at AW+W handshake
+			if (vif.AWVALID && vif.AWREADY) begin
+				txn = new();
+				txn.trans = WRITE;
+				txn.addr  = vif.AWADDR[15:0];
+				txn.data  = vif.WDATA;
+				`uvm_info("MON", txn.convert2string(), UVM_LOW)
+				item_collected_port.write(txn);
+			end
+
+			// Latch AR address the moment AR handshake fires
+			if (vif.ARVALID && vif.ARREADY) begin
+				latched_araddr = vif.ARADDR[15:0];
+			end
+
+			// Report read transaction when R handshake fires
+			if (vif.RVALID && vif.RREADY) begin
+				txn = new();
+				txn.trans = READ;
+				txn.addr  = latched_araddr;
+				txn.data  = vif.RDATA;
+				`uvm_info("MON", txn.convert2string(), UVM_LOW)
+				item_collected_port.write(txn);
+			end
+		end
+	endtask
    
 endclass // uvm_axi4lite_mon
