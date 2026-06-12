@@ -50,5 +50,12 @@ interface uvm_axi4lite_if;
    logic [31:0]     GPOUT;
    logic 	    INT;
    logic [31:0]     GPIN;
+   logic            IRQ;
+
+   task do_reset();
+      force top.rst_n = 1'b0;
+      repeat(10) @(posedge clk);
+      release top.rst_n;
+   endtask
 
 endinterface // uvm_axi4lite_if

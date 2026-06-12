@@ -1,211 +1,57 @@
 ////////////////////////////////////////////////////////////////////////////////
-// axi4lite_tests.sv — UVM test classes for axi_data_mem
-//
-// Three tests, each selectable via +UVM_TESTNAME=<name>:
-//
-//   test_random     — random read/write transactions (uses uvm_axi4lite_random_seq)
-//   test_corner     — directed corner-case addresses: 0x0000, 0x1FFC (last word)
-//   test_regression — write-then-read-back every address in a small walking
-//                     pattern and self-check the returned data
+// axi4lite_tests.sv — UVM test classes for axi_cnn CNN inference
 ////////////////////////////////////////////////////////////////////////////////
 
-// ---------------------------------------------------------------------------
-// Base test — builds env and sets the virtual interface in the config DB
-// (the top module already sets "uvm_test_top.*"; the base test just provides
-// a convenient place for shared logic)
-// ---------------------------------------------------------------------------
-class base_test extends uvm_test;
-    `uvm_component_utils(base_test)
+class cnn_scoreboard extends uvm_scoreboard;
+    `uvm_component_utils(cnn_scoreboard)
 
-    uvm_axi4lite_env env;
+    uvm_analysis_imp #(uvm_axi4lite_txn, cnn_scoreboard) analysis_export;
 
-    function new(string name, uvm_component parent);
-        super.new(name, parent);
-    endfunction
-
-    function void build_phase(uvm_phase phase);
-        super.build_phase(phase);
-        env = uvm_axi4lite_env::type_id::create("env", this);
-        // The virtual interface is already in the DB under "uvm_test_top.*"
-        // so env and its children will find it automatically.
-    endfunction
-
-    // Raise/drop objection in each leaf test so the base keeps it simple.
-endclass
-
-// ---------------------------------------------------------------------------
-// test_random — fires uvm_axi4lite_random_seq (5–20 random read/write txns)
-// ---------------------------------------------------------------------------
-class test_random extends base_test;
-    `uvm_component_utils(test_random)
-
-    function new(string name, uvm_component parent);
-        super.new(name, parent);
-    endfunction
-
-    task run_phase(uvm_phase phase);
-        uvm_axi4lite_random_seq seq;
-        phase.raise_objection(this);
-        seq = uvm_axi4lite_random_seq::type_id::create("seq");
-        `uvm_info("TEST", "Starting test_random", UVM_LOW)
-        seq.start(env.agt.sqr);
-        #200;
-        `uvm_info("TEST", "test_random DONE", UVM_LOW)
-        phase.drop_objection(this);
-    endtask
-endclass
-
-// ---------------------------------------------------------------------------
-// test_corner — directed sequence hitting the first and last valid addresses
-//               of the 8 KB memory (word addresses 0x000 and 0x7FF)
-// ---------------------------------------------------------------------------
-class corner_seq extends uvm_axi4lite_base_seq;
-    `uvm_object_utils(corner_seq)
-
-    function new(string name = "corner_seq");
-        super.new(name);
-    endfunction
-
-    task body();
-        uvm_axi4lite_txn item;
-        // List of {addr[12:0], data} pairs to write then read back
-        // Addresses are byte addresses; LSB[1:0] unused (word aligned)
-        bit [15:0] corner_addrs[4] = '{
-            16'h0000,          // word 0  — first word
-            16'h0004,          // word 1  — second word
-            16'h1FF8,          // word 2046 — second-to-last
-            16'h1FFC           // word 2047 — last word (addr = 13'h1FFC)
-        };
-        bit [31:0] wr_data[4]  = '{32'hDEAD_BEEF,
-                                    32'hCAFE_BABE,
-                                    32'hA5A5_A5A5,
-                                    32'h1234_5678};
-
-        `uvm_info("SEQ", "corner_seq: writing corner addresses", UVM_LOW)
-
-        // Write phase
-        foreach (corner_addrs[i]) begin
-            `uvm_create(item)
-            item.trans  = WRITE;
-            item.addr   = corner_addrs[i];
-            item.data   = wr_data[i];
-            item.cycles = 1;
-            `uvm_send(item)
-        end
-
-        // Read-back phase
-        `uvm_info("SEQ", "corner_seq: reading back corner addresses", UVM_LOW)
-        foreach (corner_addrs[i]) begin
-            `uvm_create(item)
-            item.trans  = READ;
-            item.addr   = corner_addrs[i];
-            item.cycles = 1;
-            `uvm_send(item)
-        end
-    endtask
-endclass
-
-class test_corner extends base_test;
-    `uvm_component_utils(test_corner)
-
-    function new(string name, uvm_component parent);
-        super.new(name, parent);
-    endfunction
-
-    task run_phase(uvm_phase phase);
-        corner_seq seq;
-        phase.raise_objection(this);
-        seq = corner_seq::type_id::create("seq");
-        `uvm_info("TEST", "Starting test_corner", UVM_LOW)
-        seq.start(env.agt.sqr);
-        #200;
-        `uvm_info("TEST", "test_corner DONE", UVM_LOW)
-        phase.drop_objection(this);
-    endtask
-endclass
-
-// ---------------------------------------------------------------------------
-// test_regression — walking-ones data pattern:
-//   Write 32 words with data = 32'h1 << word_index,
-//   then read each one back and compare in the scoreboard below.
-//
-// Scoreboard: subscribes to the monitor's analysis port and checks that
-// every READ transaction returns the last value written to that address.
-// ---------------------------------------------------------------------------
-
-// Lightweight scoreboard (self-contained inside this file)
-class mem_scoreboard extends uvm_scoreboard;
-    `uvm_component_utils(mem_scoreboard)
-
-    uvm_analysis_imp #(uvm_axi4lite_txn, mem_scoreboard) analysis_export;
-
-    // Shadow memory: byte-address → expected data
-    bit [31:0] shadow [bit [15:0]];
-
-    int pass_count;
-    int fail_count;
+    bit [31:0] last_data_out;
+    bit        data_out_captured;
+    int        txn_count;
+    int        write_count;
+    int        read_count;
 
     function new(string name, uvm_component parent);
         super.new(name, parent);
         analysis_export = new("analysis_export", this);
-        pass_count = 0;
-        fail_count = 0;
+        txn_count = 0;
+        write_count = 0;
+        read_count = 0;
+        data_out_captured = 0;
     endfunction
 
     function void write(uvm_axi4lite_txn txn);
-        bit [15:0] word_addr;
-        // Mask to 13-bit byte address, word-align
-        word_addr = txn.addr & 16'h1FFC;
-
+        txn_count++;
         if (txn.trans == WRITE) begin
-            shadow[word_addr] = txn.data;
-            `uvm_info("SCB", $sformatf("WR addr=%0h data=%0h (stored)",
-                                        word_addr, txn.data), UVM_HIGH)
-        end else begin  // READ
-            if (shadow.exists(word_addr)) begin
-                if (txn.data === shadow[word_addr]) begin
-                    pass_count++;
-                    `uvm_info("SCB", $sformatf(
-                        "PASS RD addr=%0h exp=%0h got=%0h",
-                        word_addr, shadow[word_addr], txn.data), UVM_LOW)
-                end else begin
-                    fail_count++;
-                    `uvm_error("SCB", $sformatf(
-                        "FAIL RD addr=%0h exp=%0h got=%0h",
-                        word_addr, shadow[word_addr], txn.data))
-                end
-            end else begin
-                // Read before write — memory resets to 0
-                if (txn.data === 32'h0) begin
-                    pass_count++;
-                    `uvm_info("SCB", $sformatf(
-                        "PASS RD (uninit) addr=%0h got=0", word_addr), UVM_LOW)
-                end else begin
-                    fail_count++;
-                    `uvm_error("SCB", $sformatf(
-                        "FAIL RD (uninit) addr=%0h expected 0 got=%0h",
-                        word_addr, txn.data))
-                end
+            write_count++;
+            `uvm_info("SCB", $sformatf("WR addr=%04h data=%08h (wr #%0d)",
+                txn.addr, txn.data, write_count), UVM_HIGH)
+        end else begin
+            read_count++;
+            `uvm_info("SCB", $sformatf("RD addr=%04h data=%08h (rd #%0d)",
+                txn.addr, txn.data, read_count), UVM_LOW)
+            if ((txn.addr & 16'h0FFC) == 16'h07D8) begin
+                last_data_out = txn.data;
+                data_out_captured = 1;
+                `uvm_info("SCB", $sformatf("DATA_OUT captured: %08h", txn.data), UVM_LOW)
             end
         end
     endfunction
 
     function void report_phase(uvm_phase phase);
         `uvm_info("SCB", $sformatf(
-            "Scoreboard summary: PASS=%0d  FAIL=%0d",
-            pass_count, fail_count), UVM_LOW)
-        if (fail_count > 0)
-            `uvm_error("SCB", "*** REGRESSION FAILED ***")
-        else
-            `uvm_info("SCB", "*** REGRESSION PASSED ***", UVM_LOW)
+            "Scoreboard: %0d WR, %0d RD, %0d total transactions",
+            write_count, read_count, txn_count), UVM_LOW)
     endfunction
 endclass
 
-// Regression environment — adds the scoreboard and wires monitor → scoreboard
-class regression_env extends uvm_axi4lite_env;
-    `uvm_component_utils(regression_env)
+class cnn_inference_env extends uvm_env;
+    `uvm_component_utils(cnn_inference_env)
 
-    mem_scoreboard scb;
+    uvm_axi4lite_agt agt;
+    cnn_scoreboard scb;
 
     function new(string name, uvm_component parent);
         super.new(name, parent);
@@ -213,58 +59,190 @@ class regression_env extends uvm_axi4lite_env;
 
     function void build_phase(uvm_phase phase);
         super.build_phase(phase);
-        scb = mem_scoreboard::type_id::create("scb", this);
+        agt = uvm_axi4lite_agt::type_id::create("agt", this);
+        scb = cnn_scoreboard::type_id::create("scb", this);
     endfunction
 
     function void connect_phase(uvm_phase phase);
-        // Connect monitor's analysis port to the scoreboard
         agt.mon.item_collected_port.connect(scb.analysis_export);
     endfunction
 endclass
 
-// Walking-ones write-then-read sequence
-class regression_seq extends uvm_axi4lite_base_seq;
-    `uvm_object_utils(regression_seq)
+class cnn_write_data_seq extends uvm_axi4lite_base_seq;
+    `uvm_object_utils(cnn_write_data_seq)
 
-    parameter int NUM_WORDS = 32;   // 32 words = 128 bytes
+    shortint signed input_data[1960];
 
-    function new(string name = "regression_seq");
+    function new(string name = "cnn_write_data_seq");
         super.new(name);
     endfunction
 
     task body();
         uvm_axi4lite_txn item;
+        bit [31:0] word;
 
-        `uvm_info("SEQ", $sformatf(
-            "regression_seq: writing %0d words (walking-ones)", NUM_WORDS), UVM_LOW)
+        `uvm_info("SEQ", "Writing 490 input words to CNN DATA_IN", UVM_LOW)
 
-        // Write: word i at byte address i*4, data = 1 << (i % 32)
-        for (int i = 0; i < NUM_WORDS; i++) begin
+        // Reset CNN controller
+        `uvm_create(item)
+        item.trans  = WRITE;
+        item.addr   = 16'h0000;
+        item.data   = 32'h00000000;
+        item.cycles = 0;
+        `uvm_send(item)
+
+        #50;
+
+        for (int w = 0; w < 490; w++) begin
+            word = 0;
+            for (int b = 0; b < 4; b++) begin
+                int idx = w * 4 + b;
+                word |= (input_data[idx] & 32'hFF) << (8 * b);
+            end
             `uvm_create(item)
             item.trans  = WRITE;
-            item.addr   = 16'(i * 4);
-            item.data   = 32'(1 << (i % 32));
-            item.cycles = 1;
+            item.addr   = 16'h0008 + 16'(w * 4);
+            item.data   = word;
+            item.cycles = 0;
             `uvm_send(item)
         end
 
-        `uvm_info("SEQ", "regression_seq: reading back", UVM_LOW)
+        `uvm_info("SEQ", "Writing CONFIG register (start inference)", UVM_LOW)
+        `uvm_create(item)
+        item.trans  = WRITE;
+        item.addr   = 16'h0004;
+        item.data   = 32'h00000001;
+        item.cycles = 0;
+        `uvm_send(item)
 
-        // Read back in the same order
-        for (int i = 0; i < NUM_WORDS; i++) begin
-            `uvm_create(item)
-            item.trans  = READ;
-            item.addr   = 16'(i * 4);
-            item.cycles = 1;
-            `uvm_send(item)
-        end
+        `uvm_info("SEQ", "All 490 data words + CONFIG written", UVM_LOW)
     endtask
 endclass
 
-class test_regression extends uvm_test;
-    `uvm_component_utils(test_regression)
+class single_read_seq extends uvm_axi4lite_base_seq;
+    `uvm_object_utils(single_read_seq)
 
-    regression_env env;   // uses the upgraded env with scoreboard
+    bit [15:0] rd_addr;
+
+    function new(string name = "single_read_seq");
+        super.new(name);
+    endfunction
+
+    task body();
+        uvm_axi4lite_txn item;
+        `uvm_create(item)
+        item.trans  = READ;
+        item.addr   = rd_addr;
+        item.cycles = 0;
+        `uvm_send(item)
+    endtask
+endclass
+
+class single_write_seq extends uvm_axi4lite_base_seq;
+    `uvm_object_utils(single_write_seq)
+
+    bit [15:0] wr_addr;
+    bit [31:0] wr_data;
+
+    function new(string name = "single_write_seq");
+        super.new(name);
+    endfunction
+
+    task body();
+        uvm_axi4lite_txn item;
+        `uvm_create(item)
+        item.trans  = WRITE;
+        item.addr   = wr_addr;
+        item.data   = wr_data;
+        item.cycles = 0;
+        `uvm_send(item)
+    endtask
+endclass
+
+class test_cnn_no extends uvm_test;
+    `uvm_component_utils(test_cnn_no)
+
+    cnn_inference_env env;
+    protected virtual uvm_axi4lite_if vif;
+    localparam byte expected[4] = '{-128, -114, -128, 110};
+    
+    function new(string name, uvm_component parent);
+        super.new(name, parent);
+    endfunction
+
+    function void build_phase(uvm_phase phase);
+        super.build_phase(phase);
+        env = cnn_inference_env::type_id::create("env", this);
+        if (!uvm_config_db#(virtual uvm_axi4lite_if)::get(this, "", "vif", vif))
+            `uvm_fatal("NOVIF", "Virtual interface not found in test_cnn_no")
+    endfunction
+
+    task run_phase(uvm_phase phase);
+        cnn_write_data_seq wr_seq;
+        single_read_seq rd_seq;
+
+        phase.raise_objection(this);
+        `uvm_info("TEST", "Starting test_cnn_no (input=conv2d_input_no)", UVM_LOW)
+
+        wr_seq = cnn_write_data_seq::type_id::create("wr_seq");
+        for (int i = 0; i < 1960; i++)
+            wr_seq.input_data[i] = input_data_pkg::conv2d_input_no[i];
+        wr_seq.start(env.agt.sqr);
+
+        `uvm_info("TEST", "Waiting for inference to complete (IRQ)...", UVM_LOW)
+        @(posedge vif.IRQ);   // now wait for this inference to actually finish
+        `uvm_info("TEST", "IRQ asserted — inference complete", UVM_LOW)
+
+        #200;
+
+        rd_seq = single_read_seq::type_id::create("rd_seq");
+        rd_seq.rd_addr = 16'h07D8;
+        rd_seq.start(env.agt.sqr);
+
+        #500;
+
+        check_result(expected, "test_cnn_no");
+        vif.do_reset();
+        #100;
+        phase.drop_objection(this);
+    endtask
+
+    task check_result(byte exp[4], string label);
+        bit [31:0] result;
+        bit pass;
+
+        if (!env.scb.data_out_captured) begin
+            `uvm_error("TEST", "DATA_OUT was never read — scoreboard has no result")
+            return;
+        end
+
+        result = env.scb.last_data_out;
+        `uvm_info("TEST", $sformatf("DATA_OUT = %08h", result), UVM_LOW)
+
+        pass = 1;
+        for (int i = 0; i < 4; i++) begin
+            byte actual_byte;
+            actual_byte = byte'(result[8*i +: 8]);
+            `uvm_info("RESULT", $sformatf(
+                "Byte %0d: expected=%0d  actual=%0d  %s",
+                i, exp[i], actual_byte,
+                (actual_byte == exp[i]) ? "PASS" : "FAIL"), UVM_LOW)
+            if (actual_byte != exp[i]) pass = 0;
+        end
+
+        if (pass)
+            `uvm_info("TEST", $sformatf("*** %s PASSED ***", label), UVM_LOW)
+        else
+            `uvm_error("TEST", $sformatf("*** %s FAILED ***", label))
+    endtask
+endclass
+
+class test_cnn_yes extends uvm_test;
+    `uvm_component_utils(test_cnn_yes)
+
+    cnn_inference_env env;
+    protected virtual uvm_axi4lite_if vif;
+    localparam byte expected[4] = '{-128, -128, 121, -128};
 
     function new(string name, uvm_component parent);
         super.new(name, parent);
@@ -272,17 +250,226 @@ class test_regression extends uvm_test;
 
     function void build_phase(uvm_phase phase);
         super.build_phase(phase);
-        env = regression_env::type_id::create("env", this);
+        env = cnn_inference_env::type_id::create("env", this);
+        if (!uvm_config_db#(virtual uvm_axi4lite_if)::get(this, "", "vif", vif))
+            `uvm_fatal("NOVIF", "Virtual interface not found in test_cnn_yes")
     endfunction
 
     task run_phase(uvm_phase phase);
-        regression_seq seq;
+        cnn_write_data_seq wr_seq;
+        single_read_seq rd_seq;
+
         phase.raise_objection(this);
-        seq = regression_seq::type_id::create("seq");
-        `uvm_info("TEST", "Starting test_regression", UVM_LOW)
-        seq.start(env.agt.sqr);
-        #500;   // allow last read response to propagate to monitor/scoreboard
-        `uvm_info("TEST", "test_regression DONE", UVM_LOW)
+        `uvm_info("TEST", "Starting test_cnn_yes (input=conv2d_input_yes)", UVM_LOW)
+
+        wr_seq = cnn_write_data_seq::type_id::create("wr_seq");
+        for (int i = 0; i < 1960; i++)
+            wr_seq.input_data[i] = input_data_pkg::conv2d_input_yes[i];
+        wr_seq.start(env.agt.sqr);
+
+        `uvm_info("TEST", "Waiting for inference to complete (IRQ)...", UVM_LOW)
+        @(posedge vif.IRQ);
+        `uvm_info("TEST", "IRQ asserted — inference complete", UVM_LOW)
+
+        #200;
+
+        rd_seq = single_read_seq::type_id::create("rd_seq");
+        rd_seq.rd_addr = 16'h07D8;
+        rd_seq.start(env.agt.sqr);
+
+        #500;
+
+        check_result(expected, "test_cnn_yes");
+        vif.do_reset();
+        #100;
         phase.drop_objection(this);
+    endtask
+
+    task check_result(byte exp[4], string label);
+        bit [31:0] result;
+        bit pass;
+
+        if (!env.scb.data_out_captured) begin
+            `uvm_error("TEST", "DATA_OUT was never read — scoreboard has no result")
+            return;
+        end
+
+        result = env.scb.last_data_out;
+        `uvm_info("TEST", $sformatf("DATA_OUT = %08h", result), UVM_LOW)
+
+        pass = 1;
+        for (int i = 0; i < 4; i++) begin
+            byte actual_byte;
+            actual_byte = byte'(result[8*i +: 8]);
+            `uvm_info("RESULT", $sformatf(
+                "Byte %0d: expected=%0d  actual=%0d  %s",
+                i, exp[i], actual_byte,
+                (actual_byte == exp[i]) ? "PASS" : "FAIL"), UVM_LOW)
+            if (actual_byte != exp[i]) pass = 0;
+        end
+
+        if (pass)
+            `uvm_info("TEST", $sformatf("*** %s PASSED ***", label), UVM_LOW)
+        else
+            `uvm_error("TEST", $sformatf("*** %s FAILED ***", label))
+    endtask
+endclass
+
+class test_cnn_silence extends uvm_test;
+    `uvm_component_utils(test_cnn_silence)
+
+    cnn_inference_env env;
+    protected virtual uvm_axi4lite_if vif;
+    localparam byte expected[4] = '{-39, -67, -67, -77};
+
+    function new(string name, uvm_component parent);
+        super.new(name, parent);
+    endfunction
+
+    function void build_phase(uvm_phase phase);
+        super.build_phase(phase);
+        env = cnn_inference_env::type_id::create("env", this);
+        if (!uvm_config_db#(virtual uvm_axi4lite_if)::get(this, "", "vif", vif))
+            `uvm_fatal("NOVIF", "Virtual interface not found in test_cnn_silence")
+    endfunction
+
+    task run_phase(uvm_phase phase);
+        cnn_write_data_seq wr_seq;
+        single_read_seq rd_seq;
+
+        phase.raise_objection(this);
+        `uvm_info("TEST", "Starting test_cnn_silence (input=conv2d_input_silence)", UVM_LOW)
+
+        wr_seq = cnn_write_data_seq::type_id::create("wr_seq");
+        for (int i = 0; i < 1960; i++)
+            wr_seq.input_data[i] = input_data_pkg::conv2d_input_silence[i];
+        wr_seq.start(env.agt.sqr);
+
+        `uvm_info("TEST", "Waiting for inference to complete (IRQ)...", UVM_LOW)
+        @(posedge vif.IRQ);
+        `uvm_info("TEST", "IRQ asserted — inference complete", UVM_LOW)
+
+        #200;
+
+        rd_seq = single_read_seq::type_id::create("rd_seq");
+        rd_seq.rd_addr = 16'h07D8;
+        rd_seq.start(env.agt.sqr);
+
+        #500;
+
+        check_result(expected, "test_cnn_silence");
+
+        vif.do_reset();
+        #100;
+        phase.drop_objection(this);
+    endtask
+
+    task check_result(byte exp[4], string label);
+        bit [31:0] result;
+        bit pass;
+
+        if (!env.scb.data_out_captured) begin
+            `uvm_error("TEST", "DATA_OUT was never read — scoreboard has no result")
+            return;
+        end
+
+        result = env.scb.last_data_out;
+        `uvm_info("TEST", $sformatf("DATA_OUT = %08h", result), UVM_LOW)
+
+        pass = 1;
+        for (int i = 0; i < 4; i++) begin
+            byte actual_byte;
+            actual_byte = byte'(result[8*i +: 8]);
+            `uvm_info("RESULT", $sformatf(
+                "Byte %0d: expected=%0d  actual=%0d  %s",
+                i, exp[i], actual_byte,
+                (actual_byte == exp[i]) ? "PASS" : "FAIL"), UVM_LOW)
+            if (actual_byte != exp[i]) pass = 0;
+        end
+
+        if (pass)
+            `uvm_info("TEST", $sformatf("*** %s PASSED ***", label), UVM_LOW)
+        else
+            `uvm_error("TEST", $sformatf("*** %s FAILED ***", label))
+    endtask
+endclass
+
+class test_cnn_noise extends uvm_test;
+    `uvm_component_utils(test_cnn_noise)
+
+    cnn_inference_env env;
+    protected virtual uvm_axi4lite_if vif;
+    localparam byte expected[4] = '{115, -125, -126, -125};
+
+
+    function new(string name, uvm_component parent);
+        super.new(name, parent);
+    endfunction
+
+    function void build_phase(uvm_phase phase);
+        super.build_phase(phase);
+        env = cnn_inference_env::type_id::create("env", this);
+        if (!uvm_config_db#(virtual uvm_axi4lite_if)::get(this, "", "vif", vif))
+            `uvm_fatal("NOVIF", "Virtual interface not found in test_cnn_noise")
+    endfunction
+
+    task run_phase(uvm_phase phase);
+        cnn_write_data_seq wr_seq;
+        single_read_seq rd_seq;
+
+        phase.raise_objection(this);
+        `uvm_info("TEST", "Starting test_cnn_noise (input=conv2d_input_noise)", UVM_LOW)
+
+        wr_seq = cnn_write_data_seq::type_id::create("wr_seq");
+        for (int i = 0; i < 1960; i++)
+            wr_seq.input_data[i] = input_data_pkg::conv2d_input_noise[i];
+        wr_seq.start(env.agt.sqr);
+
+        `uvm_info("TEST", "Waiting for inference to complete (IRQ)...", UVM_LOW)
+        @(posedge vif.IRQ);
+        `uvm_info("TEST", "IRQ asserted — inference complete", UVM_LOW)
+
+        #200;
+
+        rd_seq = single_read_seq::type_id::create("rd_seq");
+        rd_seq.rd_addr = 16'h07D8;
+        rd_seq.start(env.agt.sqr);
+
+        #500;
+
+        check_result(expected, "test_cnn_noise");
+
+        vif.do_reset();
+        #100;
+        phase.drop_objection(this);
+    endtask
+
+    task check_result(byte exp[4], string label);
+        bit [31:0] result;
+        bit pass;
+
+        if (!env.scb.data_out_captured) begin
+            `uvm_error("TEST", "DATA_OUT was never read — scoreboard has no result")
+            return;
+        end
+
+        result = env.scb.last_data_out;
+        `uvm_info("TEST", $sformatf("DATA_OUT = %08h", result), UVM_LOW)
+
+        pass = 1;
+        for (int i = 0; i < 4; i++) begin
+            byte actual_byte;
+            actual_byte = byte'(result[8*i +: 8]);
+            `uvm_info("RESULT", $sformatf(
+                "Byte %0d: expected=%0d  actual=%0d  %s",
+                i, exp[i], actual_byte,
+                (actual_byte == exp[i]) ? "PASS" : "FAIL"), UVM_LOW)
+            if (actual_byte != exp[i]) pass = 0;
+        end
+
+        if (pass)
+            `uvm_info("TEST", $sformatf("*** %s PASSED ***", label), UVM_LOW)
+        else
+            `uvm_error("TEST", $sformatf("*** %s FAILED ***", label))
     endtask
 endclass

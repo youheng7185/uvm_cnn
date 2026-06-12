@@ -1,0 +1,3 @@
+[submodule "2026_rv1480_axi_cnn_core"]
+	path = 2026_rv1480_axi_cnn_core
+	url = git@github.com:wcr490/2026_rv1480_axi_cnn_core.git
